@@ -249,22 +249,40 @@ export const apiMap: { [key: string]: Api } = {
 
       if (response.headers.get("Content-Type")?.includes("application/json")) {
         const data = await response.json();
-        yield data.choices[0]?.message?.content.find(
-          (item: any) => item.type === "text",
-        )?.text;
+        const content = data.choices?.[0]?.message?.content;
+        if (typeof content === "string") {
+          yield content;
+        } else if (Array.isArray(content)) {
+          for (const item of content) {
+            if (item.type === "text" && typeof item.text === "string") {
+              yield item.text;
+            }
+          }
+        }
         return;
       } else if (
         response.headers.get("Content-Type")?.includes("text/event-stream")
       ) {
         if (!response.body)
           throw new Error("Response body is null for stream response");
-        for await (const { event, data } of sseParser(
+        for await (const { data } of sseParser(
           response.body.getReader(),
         )) {
-          if (data) {
-            const text = JSON.parse(data).choices?.[0]?.delta?.content;
-            if (typeof text === "string") {
-              yield text;
+          if (!data) continue;
+          const content = JSON.parse(data).choices?.[0]?.delta?.content;
+          // Reasoning models stream `content` as an array of typed chunks
+          // (e.g. {type: "thinking", ...}, {type: "text", text: "..."}) and
+          // only switch to a plain string once the answer phase begins. The
+          // transition delta carries the closing thinking chunk and the first
+          // text chunk together, so iterate every item instead of expecting a
+          // string. Thinking chunks are not rendered.
+          if (typeof content === "string") {
+            yield content;
+          } else if (Array.isArray(content)) {
+            for (const item of content) {
+              if (item.type === "text" && typeof item.text === "string") {
+                yield item.text;
+              }
             }
           }
         }

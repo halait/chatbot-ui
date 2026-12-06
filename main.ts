@@ -154,6 +154,68 @@ async function branchMessage(messageId: number) {
   router.goTo(`/conversation/${branch.head!.data.conversationKey}`);
 }
 
+// Assemble the message list an API request would see up to and
+// including `lastMessage`: developer message, live window after the
+// summary watermark (folded into the developer message), hints merged.
+function buildMessages(
+  lastMessage: DoubleLinkedListNode<ConversationMessageData> | null,
+): Message[] {
+  let messages: Message[] = [];
+  let summaryContent: string | null = null;
+  let currentNode = currentConversation.head;
+  while (currentNode != null) {
+    const msg: Message = {
+      role: currentNode.data.message.role,
+      content: currentNode.data.message.content,
+    };
+    if (msg.role === "summary") {
+      // Summary nodes are never sent directly: they replace everything
+      // before them (except the developer message) and get folded into
+      // the developer message below. Empty nodes (e.g. mid-stream) are
+      // skipped entirely.
+      if (msg.content) {
+        summaryContent = msg.content;
+        messages = messages.filter((m) => m.role === "developer");
+      }
+    } else if (msg.role !== "hint") {
+      // Skip hint messages — if the last message is a hint,
+      // it gets merged into the final user message below.
+      messages.push(msg);
+    }
+    // A summary node is a watermark, not a stop point: the live window
+    // after it must still be sent.
+    if (currentNode === lastMessage && msg.role !== "summary") {
+      break;
+    }
+    currentNode = currentNode.next;
+  }
+  if (lastMessage?.data.message.role === "hint") {
+    const hintBlock = `[Hint]\n${lastMessage.data.message.content}`;
+    const last = messages[messages.length - 1];
+    if (last && last.role === "user") {
+      last.content += `\n\n${hintBlock}`;
+    } else {
+      messages.push({ role: "user", content: hintBlock });
+    }
+  }
+
+  if (summaryContent) {
+    // Append the summary to the first developer message (every fetcher
+    // treats the first developer specially), or create one if absent.
+    const developerIndex = messages.findIndex((m) => m.role === "developer");
+    const summaryBlock = `\n\n[Summary]\n${summaryContent}`;
+    if (developerIndex !== -1) {
+      messages[developerIndex].content += summaryBlock;
+    } else {
+      messages.unshift({
+        role: "developer",
+        content: `[Summary]\n${summaryContent}`,
+      });
+    }
+  }
+  return messages;
+}
+
 async function summarizeConversation() {
   // Use the last summary node as the roll-up base. Older summaries stay
   // in the list as history — the payload walk picks up the last one.
@@ -194,16 +256,17 @@ async function summarizeConversation() {
     return;
   }
 
+  // Reuse the live-request message building: the JSON carries the
+  // messages exactly as a live request would see them up to the last
+  // summarizable node — developer prompt(s) in place, with the previous
+  // summary already folded into the first one — and the verbatim tail
+  // left out. Developer messages stay inside the JSON as data, so the
+  // request itself has a single developer message (the task) that every
+  // fetcher treats as the system prompt.
   // JSON input: unambiguous role attribution even when message contents
   // contain newlines, colons, or role-like text.
   const summaryInput = {
-    ...(lastSummaryNode && lastSummaryNode.data.message.content
-      ? { previousSummary: lastSummaryNode.data.message.content }
-      : {}),
-    messages: summarizableNodes.map((node) => ({
-      role: node.data.message.role,
-      content: node.data.message.content,
-    })),
+    messages: buildMessages(summarizableNodes[summarizableNodes.length - 1]),
   };
 
   // The new summary goes right before the verbatim tail. It is added
@@ -225,20 +288,17 @@ async function summarizeConversation() {
   let lastUpdate = 0;
 
   try {
+    const summarizeInstruction =
+      "You are summarizing a long conversation so it fits in context. " +
+      "The conversation is provided as JSON: a 'messages' array of " +
+      "{role, content} objects. Write a summary of the " +
+      "conversation, preserving relevant information for " +
+      "continuing it correctly. Do not summarize the developer " +
+      "message — it is there for context only. The first developer message may contain a previous summary, which should be " +
+      "incorporated into the new summary.";
     const response = apiMap[apiParams.api].fetcher(
       [
-        {
-          role: "developer",
-          content:
-            "You are summarizing a long conversation so it fits in context. " +
-            "The conversation is provided as JSON: a 'messages' array of " +
-            "{role, content} objects, and optionally a 'previousSummary' " +
-            "string covering earlier messages. Write a concise summary of " +
-            "everything that has happened, combining the previous summary " +
-            "(if present) with the new messages, preserving the information " +
-            "that matters for continuing the conversation correctly. " +
-            "Do not include anything from this instruction in the summary.",
-        },
+        { role: "developer", content: summarizeInstruction },
         { role: "user", content: JSON.stringify(summaryInput) },
       ],
       apiParams.params,
@@ -301,61 +361,7 @@ async function streamResponse(
     return;
   }
 
-  let messages: Message[] = [];
-  let summaryContent: string | null = null;
-  let currentNode = currentConversation.head;
-  while (currentNode != null) {
-    const msg: Message = {
-      role: currentNode.data.message.role,
-      content: currentNode.data.message.content,
-    };
-    if (msg.role === "summary") {
-      // Summary nodes are never sent directly: they replace everything
-      // before them (except the developer message) and get folded into
-      // the developer message below. Empty nodes (e.g. mid-stream) are
-      // skipped entirely.
-      if (msg.content) {
-        summaryContent = msg.content;
-        messages = messages.filter((m) => m.role === "developer");
-      }
-    } else if (msg.role !== "hint") {
-      // Skip hint messages — if the last message is a hint,
-      // it gets merged into the final user message below.
-      messages.push(msg);
-    }
-    // A summary node is a watermark, not a stop point: the live window
-    // after it must still be sent.
-    if (currentNode === lastMessage && msg.role !== "summary") {
-      break;
-    }
-    currentNode = currentNode.next;
-  }
-  if (lastMessage?.data.message.role === "hint") {
-    const last = messages[messages.length - 1];
-    if (last && last.role === "user") {
-      last.content = `${last.content}\n\n[Hint: ${lastMessage.data.message.content}]`;
-    } else {
-      messages.push({
-        role: "user",
-        content: `[Hint: ${lastMessage.data.message.content}]`,
-      });
-    }
-  }
-
-  if (summaryContent) {
-    // Append the summary to the first developer message (every fetcher
-    // treats the first developer specially), or create one if absent.
-    const developerIndex = messages.findIndex((m) => m.role === "developer");
-    const summaryBlock = `\n\n[Summary of events so far]\n${summaryContent}`;
-    if (developerIndex !== -1) {
-      messages[developerIndex].content += summaryBlock;
-    } else {
-      messages.unshift({
-        role: "developer",
-        content: `[Summary of events so far]\n${summaryContent}`,
-      });
-    }
-  }
+  const messages = buildMessages(lastMessage);
 
   currentStopSignal = new AbortController();
   let response = api.fetcher(
